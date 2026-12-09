@@ -20,6 +20,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <memory>
+#include <tuple>
 #include "cells.h"
 #include "embed.h"
 #include "gfx.h"
@@ -658,6 +661,29 @@ bool Arch::place()
     if (placer == "heap") {
         PlacerHeapCfg cfg(getCtx());
         cfg.ioBufTypes.insert(id_SB_IO);
+        // All 8 flipflops of a logic tile share clock, clock enable, set/reset and clock polarity.
+        // Telling HeAP about this lets its legaliser put flipflops into tiles that already use
+        // their control set, instead of finding that out by trial and error, which fails on
+        // small, densely used devices (e.g. LP384).
+        cfg.ff_bel_bucket = getBelBucketForCellType(id_ICESTORM_LC);
+        cfg.ff_control_set_groups.resize(1);
+        for (int z = 0; z < 8; z++)
+            cfg.ff_control_set_groups.at(0).push_back(z);
+        cfg.ctrl_set_max_radius = std::vector<int>{8, 6, 4, 3, 2};
+        auto ctrl_sets = std::make_shared<std::map<std::tuple<int, int, int, bool>, int32_t>>();
+        cfg.get_cell_control_set = [ctrl_sets](Context *, const CellInfo *ci) -> int32_t {
+            if (ci->type != id_ICESTORM_LC || !ci->lcInfo.dffEnable)
+                return -1;
+            auto net_idx = [](const NetInfo *ni) { return ni ? ni->name.index : -1; };
+            auto key = std::make_tuple(net_idx(ci->lcInfo.clk), net_idx(ci->lcInfo.cen), net_idx(ci->lcInfo.sr),
+                                       ci->lcInfo.negClk);
+            auto fnd = ctrl_sets->find(key);
+            if (fnd != ctrl_sets->end())
+                return fnd->second;
+            int32_t idx = int32_t(ctrl_sets->size());
+            ctrl_sets->emplace(key, idx);
+            return idx;
+        };
         if (!placer_heap(getCtx(), cfg))
             return false;
     } else if (placer == "sa") {

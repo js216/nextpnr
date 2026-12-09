@@ -252,6 +252,7 @@ class HeAPPlacer
                      cfg.cell_placement_timeout);
         else
             log_info("Running main analytical placer.\n");
+        bool legalise_failed = false;
         while (stalled < 5 && (solved_hpwl <= legal_hpwl * 0.8)) {
             // Alternate between particular bel types and all bels
             for (auto &run : heap_runs) {
@@ -294,7 +295,17 @@ class HeAPPlacer
                 // Run strict legalisation to find a valid bel for all cells
                 update_all_chains();
                 spread_hpwl = total_hpwl();
-                legalise_placement_strict();
+                std::string fail_msg;
+                if (!legalise_placement_strict(fail_msg)) {
+                    // Legalisation of a later iteration can fail on a nearly full device where an earlier
+                    // one succeeded: keep the best legal solution found so far instead of giving up
+                    if (solution.empty())
+                        log_error("%s", fail_msg.c_str());
+                    log_info("    at iteration #%d: %s    keeping the best legal placement so far\n", iter + 1,
+                             fail_msg.c_str());
+                    legalise_failed = true;
+                    break;
+                }
                 update_all_chains();
 
                 legal_hpwl = total_hpwl();
@@ -306,6 +317,9 @@ class HeAPPlacer
                          int(spread_hpwl), int(legal_hpwl),
                          std::chrono::duration<double>(run_stopt - run_startt).count());
             }
+
+            if (legalise_failed)
+                break;
 
             // Update timing weights
             if (cfg.timing_driven)
@@ -624,8 +638,13 @@ class HeAPPlacer
             return true;
         if (ctx->getBelBucketForBel(bel) != cfg.ff_bel_bucket)
             return true;
+        // Cells in the FF bucket without a control set (e.g. a combinational-only logic cell on
+        // architectures where LUT and FF share one bel) are compatible with any control set
+        auto fnd_cs = cell_ctrl_set.find(cell);
+        if (fnd_cs == cell_ctrl_set.end())
+            return true;
         auto loc = ctx->getBelLocation(bel);
-        return control_sets.at(loc.x, loc.y).at(z_to_ctrl_set.at(loc.z)).check(cell_ctrl_set.at(cell));
+        return control_sets.at(loc.x, loc.y).at(z_to_ctrl_set.at(loc.z)).check(fnd_cs->second);
     }
 
     void bind_ctrl_set(BelId bel, IdString cell)
@@ -634,15 +653,21 @@ class HeAPPlacer
             return;
         if (ctx->getBelBucketForBel(bel) != cfg.ff_bel_bucket)
             return;
+        auto fnd_cs = cell_ctrl_set.find(cell);
+        if (fnd_cs == cell_ctrl_set.end())
+            return;
         auto loc = ctx->getBelLocation(bel);
-        control_sets.at(loc.x, loc.y).at(z_to_ctrl_set.at(loc.z)).bind(cell_ctrl_set.at(cell));
+        control_sets.at(loc.x, loc.y).at(z_to_ctrl_set.at(loc.z)).bind(fnd_cs->second);
     }
 
-    void unbind_ctrl_set(BelId bel)
+    // cell is the cell that was bound to bel (and might not be bound any more)
+    void unbind_ctrl_set(BelId bel, IdString cell)
     {
         if (cfg.ff_bel_bucket == BelBucketId() || cfg.disableCtrlSet)
             return;
         if (ctx->getBelBucketForBel(bel) != cfg.ff_bel_bucket)
+            return;
+        if (!cell_ctrl_set.count(cell))
             return;
         auto loc = ctx->getBelLocation(bel);
         auto &tile = control_sets.at(loc.x, loc.y);
@@ -845,7 +870,7 @@ class HeAPPlacer
                             bels_used.insert(bel);
                         } else {
                             ctx->unbindBel(bel);
-                            unbind_ctrl_set(bel);
+                            unbind_ctrl_set(bel, ci->name);
                             available_bels.at(ci->type).push_front(bel);
                         }
                     }
@@ -1050,10 +1075,14 @@ class HeAPPlacer
     }
 
     // Strict placement legalisation, performed after the initial HeAP spreading
-    void legalise_placement_strict()
+    // Returns false, with the reason in fail_msg, if not all cells could be legalised
+    bool legalise_placement_strict(std::string &fail_msg)
     {
         StrictLegaliser legaliser(this);
-        legaliser.run();
+        if (legaliser.run())
+            return true;
+        fail_msg = legaliser.fail_msg;
+        return false;
     }
     // Implementation of the cut-based spreading as described in the HeAP/SimPL papers
 
@@ -1096,7 +1125,8 @@ class HeAPPlacer
       public:
         StrictLegaliser(HeAPPlacer *p) : p(p), ctx(p->ctx) {};
 
-        void run()
+        // Returns false (with the reason in fail_msg) if not all cells could be legalised
+        bool run()
         {
             auto startt = std::chrono::high_resolution_clock::now();
 
@@ -1107,7 +1137,7 @@ class HeAPPlacer
                     (p->cell_to_var.at(ci->udata) != dont_solve ||
                      (ci->cluster != ClusterId() &&
                       p->cell_to_var.at(ctx->getClusterRootCell(ci->cluster)->udata) != dont_solve))) {
-                    p->unbind_ctrl_set(ci->bel);
+                    p->unbind_ctrl_set(ci->bel, ci->name);
                     ctx->unbindBel(ci->bel);
                 }
             }
@@ -1139,6 +1169,8 @@ class HeAPPlacer
                              top.first);
 
                 legalise_cell(ci);
+                if (failed)
+                    return false;
 
                 if (ctx->verbose) {
                     auto ci_endt = std::chrono::high_resolution_clock::now();
@@ -1147,7 +1179,12 @@ class HeAPPlacer
             }
             auto endt = std::chrono::high_resolution_clock::now();
             p->sl_time += std::chrono::duration<float>(endt - startt).count();
+            return true;
         }
+
+        bool failed = false;
+        std::string fail_msg;
+
         void legalise_cell(CellInfo *ci)
         {
             p->fast_bels.getBelsForCellType(ci->type, &fb);
@@ -1163,11 +1200,15 @@ class HeAPPlacer
             total_iters_noreset++;
             if (total_iters > int(p->solve_cells.size())) {
                 total_iters = 0;
-                ripup_radius = std::min(std::max(p->max_x, p->max_y), ripup_radius * 2);
+                // The search radius never exceeds the device size, and ripup only happens beyond ripup_radius:
+                // keep it below the device size so a cell that has searched the whole device can still rip up
+                // (otherwise small devices such as the iCE40 LP384 soon lose the ability to rip up at all)
+                ripup_radius = std::min(std::max(p->max_x, p->max_y) - 1, ripup_radius * 2);
             }
 
             if (total_iters_noreset > std::max(5000, 8 * int(ctx->cells.size()))) {
-                log_error("Unable to find legal placement for all cells, design is probably at utilisation limit.\n");
+                fail("Unable to find legal placement for all cells, design is probably at utilisation limit.\n");
+                return;
             }
 
             if (p->cfg.ff_bel_bucket != BelBucketId() && !p->cfg.disableCtrlSet) {
@@ -1204,12 +1245,14 @@ class HeAPPlacer
             }
 
             while (!placed) {
-                if (p->cfg.cell_placement_timeout > 0 && total_iters_for_cell > p->cfg.cell_placement_timeout)
-                    log_error("Unable to find legal placement for cell '%s' of type '%s' after %d attempts, check "
-                              "constraints and "
-                              "utilisation. Use `--placer-heap-cell-placement-timeout` to change the number of "
-                              "attempts.\n",
-                              ctx->nameOf(ci), ci->type.c_str(ctx), total_iters_for_cell);
+                if (p->cfg.cell_placement_timeout > 0 && total_iters_for_cell > p->cfg.cell_placement_timeout) {
+                    fail(stringf("Unable to find legal placement for cell '%s' of type '%s' after %d attempts, check "
+                                 "constraints and "
+                                 "utilisation. Use `--placer-heap-cell-placement-timeout` to change the number of "
+                                 "attempts.\n",
+                                 ctx->nameOf(ci), ci->type.c_str(ctx), total_iters_for_cell));
+                    return;
+                }
                 int nx, ny;
                 std::tie(nx, ny) = pick_random_loc_for_cell(ci);
 
@@ -1261,7 +1304,7 @@ class HeAPPlacer
                 if (iter_at_radius >= need_to_explore && bestBel != BelId()) {
                     CellInfo *bound = ctx->getBoundBelCell(bestBel);
                     if (bound != nullptr) {
-                        p->unbind_ctrl_set(bound->bel);
+                        p->unbind_ctrl_set(bound->bel, bound->name);
                         ctx->unbindBel(bound->bel);
                         remaining.emplace(p->chain_size[bound->name] * p->cfg.get_cell_legalisation_weight(ctx, bound),
                                           bound->name);
@@ -1288,6 +1331,12 @@ class HeAPPlacer
       private:
         HeAPPlacer *p;
         Context *ctx;
+
+        void fail(const std::string &msg)
+        {
+            failed = true;
+            fail_msg = msg;
+        }
 
         int ripup_radius, chain_ripup_radius, total_iters, total_iters_noreset;
 
@@ -1329,6 +1378,42 @@ class HeAPPlacer
             return std::make_pair(nx, ny);
         }
 
+        // Unbind the flipflops in the control set group of bel whose control set differs from that of ci, so
+        // that ci can be placed there. Fails (and changes nothing) if one of them may not be ripped up.
+        bool evict_ctrl_set_group(CellInfo *ci, BelId bel, std::vector<std::pair<BelId, CellInfo *>> &evicted)
+        {
+            Loc loc = ctx->getBelLocation(bel);
+            int32_t ci_ctrl_set = p->cell_ctrl_set.at(ci->name);
+            for (int z : p->cfg.ff_control_set_groups.at(p->z_to_ctrl_set.at(loc.z))) {
+                BelId other = ctx->getBelByLocation(Loc(loc.x, loc.y, z));
+                if (other == BelId())
+                    continue;
+                CellInfo *bound = ctx->getBoundBelCell(other);
+                if (bound == nullptr)
+                    continue;
+                auto fnd = p->cell_ctrl_set.find(bound->name);
+                if (fnd == p->cell_ctrl_set.end() || fnd->second == ci_ctrl_set)
+                    continue;
+                if (bound->cluster != ClusterId() || bound->belStrength > STRENGTH_WEAK) {
+                    restore_evicted(evicted);
+                    return false;
+                }
+                p->unbind_ctrl_set(other, bound->name);
+                ctx->unbindBel(other);
+                evicted.emplace_back(other, bound);
+            }
+            return true;
+        }
+
+        void restore_evicted(std::vector<std::pair<BelId, CellInfo *>> &evicted)
+        {
+            for (auto &ev : evicted) {
+                ctx->bindBel(ev.first, ev.second, STRENGTH_WEAK);
+                p->bind_ctrl_set(ev.first, ev.second->name);
+            }
+            evicted.clear();
+        }
+
         void try_place_cell(CellInfo *ci, int nx, int ny, int ctrl_set_group = -1)
         {
             for (auto sz : fb->at(nx).at(ny)) {
@@ -1337,8 +1422,17 @@ class HeAPPlacer
                     continue;
                 if (ctrl_set_group != -1 && p->z_to_ctrl_set.at(ctx->getBelLocation(sz).z) != ctrl_set_group)
                     continue;
-                if (ctrl_set_group == -1 && !p->test_ctrl_set(sz, ci->name))
-                    continue;
+                // Flipflops whose control set conflicts with ci and that were evicted to make room for it
+                std::vector<std::pair<BelId, CellInfo *>> evicted;
+                if (ctrl_set_group == -1 && !p->test_ctrl_set(sz, ci->name)) {
+                    // Ripping up the one cell at sz cannot resolve a control set conflict, as the other flipflops
+                    // of the group keep their control set. Once the whole device has been searched (on a small or
+                    // full device every group may be claimed by other control sets), evict the conflicting
+                    // flipflops instead. Doing that any earlier churns too much on nearly full devices.
+                    if (radius <= ripup_radius || radius < std::max(p->max_x, p->max_y) - 1 ||
+                        !evict_ctrl_set_group(ci, sz, evicted))
+                        continue;
+                }
                 // Prefer available bels; unless we are dealing with a wide radius (e.g. difficult control sets)
                 // or occasionally trigger a tiebreaker
                 if (ctx->checkBelAvail(sz) ||
@@ -1346,8 +1440,10 @@ class HeAPPlacer
                     CellInfo *bound = ctx->getBoundBelCell(sz);
                     if (bound != nullptr) {
                         // Only rip up cells without constraints
-                        if (bound->cluster != ClusterId() || bound->belStrength > STRENGTH_WEAK)
+                        if (bound->cluster != ClusterId() || bound->belStrength > STRENGTH_WEAK) {
+                            restore_evicted(evicted);
                             continue;
+                        }
                         ctx->unbindBel(bound->bel);
                     }
                     // Provisionally bind the bel
@@ -1359,7 +1455,8 @@ class HeAPPlacer
                         if (bound != nullptr) {
                             ctx->bindBel(sz, bound, STRENGTH_WEAK);
                         }
-                    } else if (ctrl_set_group == -1 && iter_at_radius < need_to_explore) {
+                        restore_evicted(evicted);
+                    } else if (ctrl_set_group == -1 && iter_at_radius < need_to_explore && evicted.empty()) {
                         // It's legal, but we haven't tried enough locations yet
                         ctx->unbindBel(sz);
                         if (bound != nullptr) {
@@ -1384,13 +1481,17 @@ class HeAPPlacer
                         }
                         break;
                     } else {
-                        // It's legal, and we've tried enough. Finish.
+                        // It's legal, and we've tried enough (or had to evict flipflops to get here). Finish.
                         if (bound != nullptr) {
-                            p->unbind_ctrl_set(sz);
+                            p->unbind_ctrl_set(sz, bound->name);
                             remaining.emplace(p->chain_size[bound->name] *
                                                       p->cfg.get_cell_legalisation_weight(ctx, bound),
                                               bound->name);
                         }
+                        for (auto &ev : evicted)
+                            remaining.emplace(p->chain_size[ev.second->name] *
+                                                      p->cfg.get_cell_legalisation_weight(ctx, ev.second),
+                                              ev.second->name);
                         Loc loc = ctx->getBelLocation(sz);
                         p->bind_ctrl_set(sz, ci->name);
                         p->cell_locs[ci->udata].x = loc.x;
@@ -1477,7 +1578,7 @@ class HeAPPlacer
                 }
                 for (auto &move : moves_made) {
                     if (move.second)
-                        p->unbind_ctrl_set(move.first);
+                        p->unbind_ctrl_set(move.first, move.second->name);
                 }
                 for (auto &target : targets) {
                     Loc loc = ctx->getBelLocation(target.second);

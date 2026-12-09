@@ -226,6 +226,8 @@ class ConstraintLegaliseWorker
             return true; // Only process chain roots
         if (cell->isPseudo())
             return true;
+        if (cell->cluster == ClusterId() && cell->bel == BelId() && rippedCells.count(cell->name))
+            return true; // ripped up to make room for a chain placed earlier; placed again once all chains are
         if (constraints_satisfied(cell)) {
             if (cell->cluster != ClusterId())
                 lockdown_chain(cell);

@@ -420,15 +420,32 @@ class SAPlacer
     // Initial random placement
     void place_initial(CellInfo *cell)
     {
-        while (cell) {
+        // Bel picks made for this cell and the chain of cells it rips up; guards against a chain that never ends
+        int64_t total_picks = 0;
+        const int64_t max_picks = std::max<int64_t>(1000000, 1000 * int64_t(ctx->cells.size()));
+        // Cells still to place: cell itself, then the cells ripped up to make room for it
+        std::vector<CellInfo *> todo{cell};
+        while (!todo.empty()) {
+            cell = todo.back();
+            todo.pop_back();
             CellInfo *ripup_target = nullptr;
             if (cell->bel != BelId()) {
                 ctx->unbindBel(cell->bel);
             }
             FastBels::FastBelsData *bel_data;
             auto type_cnt = fast_bels.getBelsForCellType(cell->type, &bel_data);
+            // Try free bels first: ripping up a placed cell only hands the problem on to that cell. On a small or
+            // nearly full device, where few free bels are legal for the ripped up cell (e.g. iCE40 flipflops
+            // whose control set clashes with that of all the other flipflops nearby), this went on for ever.
+            int free_picks = 0;
+            const int max_free_picks = std::max(100, 8 * type_cnt);
 
             while (true) {
+                if (++total_picks > max_picks)
+                    log_error("Unable to find a legal initial placement for cell '%s' of type '%s'; the design is "
+                              "probably too large or too constrained (e.g. by pins or control sets) for the "
+                              "device.\n",
+                              ctx->nameOf(cell), cell->type.c_str(ctx));
                 int nx = ctx->rng(max_x + 1), ny = ctx->rng(max_y + 1);
                 if (cfg.minBelsForGridPick >= 0 && type_cnt < cfg.minBelsForGridPick)
                     nx = ny = 0;
@@ -444,27 +461,68 @@ class SAPlacer
                     continue;
                 if (!ctx->isValidBelForCellType(cell->type, bel))
                     continue;
+                bool allow_ripup = free_picks >= max_free_picks;
+                ++free_picks;
                 ripup_target = ctx->getBoundBelCell(bel);
                 if (ripup_target != nullptr) {
-                    if (ripup_target->belStrength > STRENGTH_STRONG)
+                    if (!allow_ripup || ripup_target->belStrength > STRENGTH_STRONG)
                         continue;
                     ctx->unbindBel(bel);
                 } else if (!ctx->checkBelAvail(bel)) {
                     continue;
                 }
                 ctx->bindBel(bel, cell, STRENGTH_WEAK);
-                if (!ctx->isBelLocationValid(bel)) {
+                std::vector<std::pair<BelId, CellInfo *>> evicted;
+                if (!ctx->isBelLocationValid(bel) && (!allow_ripup || !evict_for_validity(bel, evicted))) {
                     ctx->unbindBel(bel);
                     if (ripup_target)
                         ctx->bindBel(bel, ripup_target, STRENGTH_WEAK);
                     continue;
                 }
+                for (auto &ev : evicted)
+                    todo.push_back(ev.second);
+                if (ripup_target)
+                    todo.push_back(ripup_target);
                 break;
             }
             // Back annotate location
             cell->attrs[ctx->id("BEL")] = ctx->getBelName(cell->bel).str(ctx);
-            cell = ripup_target;
         }
+    }
+
+    // bel is bound but not valid, because of other cells in its tile (such as flipflops with another control
+    // set, which ripping up the one cell at bel cannot fix). Rip up a small set of weakly bound cells of the tile
+    // that makes it valid. Returns false, and changes nothing, if there is none.
+    bool evict_for_validity(BelId bel, std::vector<std::pair<BelId, CellInfo *>> &evicted)
+    {
+        Loc loc = ctx->getBelLocation(bel);
+        bool valid = false;
+        for (auto other : ctx->getBelsByTile(loc.x, loc.y)) {
+            if (other == bel)
+                continue;
+            CellInfo *bound = ctx->getBoundBelCell(other);
+            if (bound == nullptr || bound->belStrength > STRENGTH_WEAK || bound->cluster != ClusterId())
+                continue;
+            ctx->unbindBel(other);
+            evicted.emplace_back(other, bound);
+            if (ctx->isBelLocationValid(bel)) {
+                valid = true;
+                break;
+            }
+        }
+        // Put back the cells that did not need to go
+        std::vector<std::pair<BelId, CellInfo *>> needed;
+        for (auto &ev : evicted) {
+            ctx->bindBel(ev.first, ev.second, STRENGTH_WEAK);
+            if (valid && !(ctx->isBelLocationValid(bel) && ctx->isBelLocationValid(ev.first))) {
+                ctx->unbindBel(ev.first);
+                needed.push_back(ev);
+            }
+        }
+        evicted.clear();
+        if (valid)
+            evicted = needed;
+        return valid;
     }
 
     // Attempt a SA position swap, return true on success or false on failure

@@ -511,6 +511,24 @@ static BelId find_padin_gbuf(Context *ctx, BelId bel, IdString port_name)
     return gb_bel;
 }
 
+// Whether the pin an SB_GB_IO is constrained to can drive a global network (if unconstrained, the packer reports
+// that elsewhere)
+static bool sb_gb_io_has_padin_gbuf(Context *ctx, CellInfo *cell)
+{
+    if (!cell->attrs.count(id_BEL))
+        return true;
+    BelId bel = ctx->getBelByNameStr(cell->attrs[id_BEL].as_string());
+    if (bel == BelId())
+        return true;
+    WireId wire = ctx->getBelPinWire(bel, id_GLOBAL_BUFFER_OUTPUT);
+    if (wire == WireId())
+        return false;
+    for (auto src_bel : ctx->getWireBelPins(wire))
+        if (ctx->getBelType(src_bel.bel) == id_SB_GB && src_bel.pin == id_GLOBAL_BUFFER_OUTPUT)
+            return true;
+    return false;
+}
+
 static std::unique_ptr<CellInfo> create_padin_gbuf(Context *ctx, CellInfo *cell, IdString port_name,
                                                    std::string gbuf_name)
 {
@@ -625,7 +643,29 @@ static void pack_io(Context *ctx)
     }
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        if (is_sb_gb_io(ctx, ci)) {
+        if (is_sb_gb_io(ctx, ci) && (int_or_default(ci->params, id_PIN_TYPE, 0) & 0x3) == 0x1 &&
+            !sb_gb_io_has_padin_gbuf(ctx, ci)) {
+            // The pin cannot drive a global network directly. Like the vendor tools do, use the input buffer and
+            // a global buffer fed from the fabric instead, which is the same thing for a plain (unregistered) input.
+            // Other input modes take the path below and fail there as before.
+            log_warning("SB_GB_IO '%s' is on a pin without a global buffer connection ('%s'); using an SB_IO "
+                        "driving a global buffer through the fabric instead.\n",
+                        ctx->nameOf(ci), ci->attrs[id_BEL].as_string().c_str());
+            if (ci->getPort(id_GLOBAL_BUFFER_OUTPUT) != nullptr) {
+                std::unique_ptr<CellInfo> gb = create_ice_cell(ctx, id_SB_GB, "$gbuf_" + ci->name.str(ctx) + "_io");
+                ci->movePortTo(id_GLOBAL_BUFFER_OUTPUT, gb.get(), id_GLOBAL_BUFFER_OUTPUT);
+                if (!ci->ports.count(id_D_IN_0))
+                    ci->addOutput(id_D_IN_0);
+                NetInfo *din = ci->getPort(id_D_IN_0);
+                if (din == nullptr) {
+                    din = ctx->createNet(ctx->id(ci->name.str(ctx) + "$glb_in"));
+                    ci->connectPort(id_D_IN_0, din);
+                }
+                gb->connectPort(id_USER_SIGNAL_TO_GLOBAL_BUFFER, din);
+                new_cells.push_back(std::move(gb));
+            }
+            ci->type = id_SB_IO;
+        } else if (is_sb_gb_io(ctx, ci)) {
             // If something is connecto the GLOBAL OUTPUT, create the fake 'matching' SB_GB
             std::unique_ptr<CellInfo> gb =
                     create_padin_gbuf(ctx, ci, id_GLOBAL_BUFFER_OUTPUT, "$gbuf_" + ci->name.str(ctx) + "_io");

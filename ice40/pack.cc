@@ -144,6 +144,24 @@ static bool net_is_constant(const Context *ctx, NetInfo *net, bool &value)
     }
 }
 
+// Of the logic cells whose I1/I2 inputs match those of a carry, pick one to hold the carry when none takes the
+// carry in on I3. Skip cells with a flipflop (whose control set could split the chain) and cells whose I3 is a
+// carry output, as those are better left to the carry that output feeds.
+static CellInfo *pick_unrelated_carry_lc(Context *ctx, const std::set<IdString> &carry_lcs)
+{
+    for (auto name : carry_lcs) {
+        CellInfo *lc = ctx->cells.at(name).get();
+        if (lc->type != id_ICESTORM_LC || bool_or_default(lc->params, id_DFF_ENABLE) ||
+            bool_or_default(lc->params, id_CARRY_ENABLE))
+            continue;
+        NetInfo *i3 = lc->getPort(id_I3);
+        if (i3 && i3->driver.cell && (is_carry(ctx, i3->driver.cell) || i3->driver.port == id_COUT))
+            continue;
+        return lc;
+    }
+    return nullptr;
+}
+
 // Pack carry logic
 static void pack_carries(Context *ctx)
 {
@@ -210,6 +228,9 @@ static void pack_carries(Context *ctx)
                 carry_lc = carry_ci_lc;
             } else if (ci_const && carry_lcs.size() == 1) {
                 carry_lc = ctx->cells.at(*(carry_lcs.begin())).get();
+            } else if ((carry_lc = pick_unrelated_carry_lc(ctx, carry_lcs)) != nullptr) {
+                // The carry does not need the LUT's I3 input, so it can share a logic cell with any LUT using the
+                // same I1/I2 nets
             } else {
                 // No LC to pack into matching I0/I1, insert a new one
                 std::unique_ptr<CellInfo> created_lc =

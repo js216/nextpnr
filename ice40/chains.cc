@@ -33,6 +33,7 @@ class ChainConstrainer
 {
   private:
     int feedio_lcs = 0;
+    int merged_pass_outs = 0;
     Context *ctx;
     // Split a carry chain into multiple legal chains
     std::vector<CellChain> split_carry_chain(CellChain &carryc)
@@ -89,6 +90,10 @@ class ChainConstrainer
                             tile.pop_back();
                             if (split_chain_next)
                                 start_of_chain = true;
+                            if (!split_chain_next && merge_carry_pass_out(cell->ports.at(id_COUT), *(curr_cell + 1))) {
+                                ++curr_cell;
+                                continue;
+                            }
                             passout = make_carry_pass_out(cell->ports.at(id_COUT),
                                                           split_chain_next ? nullptr : *(curr_cell + 1));
                         } else {
@@ -156,6 +161,39 @@ class ChainConstrainer
         ctx->assignCellInfo(lc.get());
         ctx->cells[lc->name] = std::move(lc);
         return ctx->cells[name].get();
+    }
+
+    // COUT drives fabric as well as the CIN of next_cell. If the LUT of next_cell is unused, let it pass the
+    // carry (its CIN) to the fabric instead of inserting a pass-out logic cell, as the vendor tools do.
+    bool merge_carry_pass_out(PortInfo &cout_port, CellInfo *next_cell)
+    {
+        NetInfo *carry_net = cout_port.net;
+        NPNR_ASSERT(carry_net != nullptr);
+        if (next_cell->getPort(id_CIN) != carry_net || next_cell->getPort(id_I3) != nullptr)
+            return false;
+        if (next_cell->lcInfo.dffEnable)
+            return false;
+        NetInfo *o = next_cell->getPort(id_O);
+        if (o != nullptr && !o->users.empty())
+            return false;
+        if (o != nullptr)
+            next_cell->disconnectPort(id_O);
+        std::vector<PortRef> fabric_users;
+        for (auto &usr : carry_net->users)
+            if (usr.cell != next_cell)
+                fabric_users.push_back(usr);
+        NetInfo *out_net = ctx->createNet(ctx->id(next_cell->name.str(ctx) + "$O"));
+        for (auto &usr : fabric_users) {
+            usr.cell->disconnectPort(usr.port);
+            usr.cell->connectPort(usr.port, out_net);
+        }
+        next_cell->connectPort(id_O, out_net);
+        // CIN is connected to I3 in hardware
+        next_cell->connectPort(id_I3, carry_net);
+        next_cell->params[id_LUT_INIT] = Property(65280, 16); // 0xff00: O = I3
+        ctx->assignCellInfo(next_cell);
+        ++merged_pass_outs;
+        return true;
     }
 
     // Insert a logic cell to legalise a CIN->fabric connection
@@ -269,6 +307,8 @@ class ChainConstrainer
             }
         }
         log_info("    %4d LCs used to legalise carry chains.\n", feedio_lcs);
+        if (merged_pass_outs > 0)
+            log_info("    %4d carry outputs passed to fabric by unused LUTs in carry chains.\n", merged_pass_outs);
     }
 
   public:
